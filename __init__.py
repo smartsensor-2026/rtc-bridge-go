@@ -16,6 +16,9 @@ class WebRTCBridge:
         auto_reconnect: Optional[bool] = None,
         room_code: Optional[str] = None,
         mdns_mode: Optional[str] = None,
+        port_min: Optional[int] = None,
+        port_max: Optional[int] = None,
+        host_ip: Optional[str] = None,
     ):
         # UI(app.yaml)에서 주입된 환경변수를 기본값으로 사용
         self.signaling_url = (
@@ -28,6 +31,9 @@ class WebRTCBridge:
 
         self._join_room = (room_code or os.getenv("ROOM_CODE", "")).strip() or None
         self.mdns_mode = (mdns_mode or os.getenv("MDNS_MODE", "query")).strip() or "query"
+        self.port_min = port_min if port_min is not None else int(os.getenv("PORT_MIN", "50000"))
+        self.port_max = port_max if port_max is not None else int(os.getenv("PORT_MAX", "50009"))
+        self.host_ip = (host_ip or os.getenv("HOST_IP", "")).strip() or None
 
         here = os.path.dirname(os.path.abspath(__file__))
         self.binary_path = os.path.join(here, "rtc-bridge-arm64")
@@ -88,6 +94,10 @@ class WebRTCBridge:
             args.append("--reconnect=false")
         if self.mdns_mode:
             args.extend(["--mdns", self.mdns_mode])
+        if self.port_min > 0 and self.port_max >= self.port_min:
+            args.extend(["--port-min", str(self.port_min), "--port-max", str(self.port_max)])
+        if self.host_ip:
+            args.extend(["--host-ip", self.host_ip])
 
         self._proc = subprocess.Popen(
             args,

@@ -175,9 +175,25 @@ func parseMDNSMode(mode string) ice.MulticastDNSMode {
 	}
 }
 
-func newPeerConnection(mdnsMode string) (*webrtc.PeerConnection, error) {
+func newPeerConnection(mdnsMode string, portMin, portMax int, hostIP string) (*webrtc.PeerConnection, error) {
 	se := webrtc.SettingEngine{}
 	se.SetICEMulticastDNSMode(parseMDNSMode(mdnsMode))
+
+	if portMin > 0 && portMax >= portMin {
+		if err := se.SetEphemeralUDPPortRange(uint16(portMin), uint16(portMax)); err != nil {
+			return nil, fmt.Errorf("invalid UDP port range %d-%d: %w", portMin, portMax, err)
+		}
+	}
+
+	if hostIP = strings.TrimSpace(hostIP); hostIP != "" {
+		if err := se.SetICEAddressRewriteRules(webrtc.ICEAddressRewriteRule{
+			External:        []string{hostIP},
+			AsCandidateType: webrtc.ICECandidateTypeHost,
+			Mode:            webrtc.ICEAddressRewriteReplace,
+		}); err != nil {
+			return nil, fmt.Errorf("invalid host IP rewrite rule (%s): %w", hostIP, err)
+		}
+	}
 
 	api := webrtc.NewAPI(webrtc.WithSettingEngine(se))
 	return api.NewPeerConnection(webrtc.Configuration{
@@ -265,8 +281,8 @@ func runSendLoop(
 }
 
 // 방 생성자
-func runCreateSession(signalingURL, mdnsMode string, stdinCh <-chan InCmd) {
-	pc, err := newPeerConnection(mdnsMode)
+func runCreateSession(signalingURL, mdnsMode string, portMin, portMax int, hostIP string, stdinCh <-chan InCmd) {
+	pc, err := newPeerConnection(mdnsMode, portMin, portMax, hostIP)
 	if err != nil {
 		emit(OutEvent{Event: "error", Error: err.Error()})
 		return
@@ -404,9 +420,12 @@ func runJoinSession(
 	signalingURL string,
 	roomCode string,
 	mdnsMode string,
+	portMin int,
+	portMax int,
+	hostIP string,
 	stdinCh <-chan InCmd,
 ) {
-	pc, err := newPeerConnection(mdnsMode)
+	pc, err := newPeerConnection(mdnsMode, portMin, portMax, hostIP)
 	if err != nil {
 		emit(OutEvent{Event: "error", Error: err.Error()})
 		return
@@ -528,6 +547,9 @@ func main() {
 	roomCode := flag.String("room", "", "Join an existing room")
 	autoReconnect := flag.Bool("reconnect", true, "Auto reconnect")
 	mdnsMode := flag.String("mdns", "query", "mDNS mode: query, gather, or disabled")
+	portMin := flag.Int("port-min", 50000, "Minimum UDP port for ICE")
+	portMax := flag.Int("port-max", 50009, "Maximum UDP port for ICE")
+	hostIP := flag.String("host-ip", os.Getenv("HOST_IP"), "External/LAN IP to advertise instead of container IP")
 	flag.Parse()
 
 	if *signalingURL == "" {
@@ -555,9 +577,9 @@ func main() {
 
 	for {
 		if *roomCode == "" {
-			runCreateSession(*signalingURL, *mdnsMode, stdinCh)
+			runCreateSession(*signalingURL, *mdnsMode, *portMin, *portMax, *hostIP, stdinCh)
 		} else {
-			runJoinSession(*signalingURL, *roomCode, *mdnsMode, stdinCh)
+			runJoinSession(*signalingURL, *roomCode, *mdnsMode, *portMin, *portMax, *hostIP, stdinCh)
 		}
 
 		if !*autoReconnect {
