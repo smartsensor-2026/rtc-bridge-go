@@ -184,6 +184,7 @@ func newPeerConnection(
 ) (*webrtc.PeerConnection, error) {
 	se := webrtc.SettingEngine{}
 	se.SetICEMulticastDNSMode(parseMDNSMode(mdnsMode))
+	se.SetICETimeouts(15*time.Second, 30*time.Second, 2*time.Second)
 
 	if portMin > 0 && portMax >= portMin {
 		if err := se.SetEphemeralUDPPortRange(uint16(portMin), uint16(portMax)); err != nil {
@@ -236,8 +237,7 @@ func setupConnectionEvents(pc *webrtc.PeerConnection) chan struct{} {
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		fmt.Fprintf(os.Stderr, "[rtc-bridge] connection state: %s\n", state.String())
-		if state == webrtc.PeerConnectionStateDisconnected ||
-			state == webrtc.PeerConnectionStateFailed ||
+		if state == webrtc.PeerConnectionStateFailed ||
 			state == webrtc.PeerConnectionStateClosed {
 			once.Do(func() {
 				close(disconnected)
@@ -565,6 +565,30 @@ func runJoinSession(
 	runSendLoop(disconnected, stdinCh, channels)
 }
 
+func listenTCPInRange(tcpPort, portMin, portMax int) (*net.TCPListener, int, error) {
+	if tcpPort <= 0 {
+		return nil, 0, nil
+	}
+
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{Port: tcpPort})
+	if err == nil {
+		return l, tcpPort, nil
+	}
+
+	if portMin > 0 && portMax >= portMin {
+		for p := portMin; p <= portMax; p++ {
+			if p == tcpPort {
+				continue
+			}
+			if alt, altErr := net.ListenTCP("tcp4", &net.TCPAddr{Port: p}); altErr == nil {
+				return alt, p, nil
+			}
+		}
+	}
+
+	return nil, 0, err
+}
+
 func main() {
 	signalingURL := flag.String("url", "", "Signaling server base URL")
 	roomCode := flag.String("room", "", "Join an existing room")
@@ -583,13 +607,13 @@ func main() {
 
 	var tcpMux ice.TCPMux
 	if *tcpPort > 0 {
-		tcpListener, err := net.ListenTCP("tcp4", &net.TCPAddr{Port: *tcpPort})
+		tcpListener, boundPort, err := listenTCPInRange(*tcpPort, *portMin, *portMax)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[rtc-bridge] ICE-TCP listen failed on :%d: %v\n", *tcpPort, err)
+			fmt.Fprintf(os.Stderr, "[rtc-bridge] ICE-TCP listen failed on :%d (range %d-%d): %v\n", *tcpPort, *portMin, *portMax, err)
 		} else {
 			defer tcpListener.Close()
 			tcpMux = webrtc.NewICETCPMux(nil, tcpListener, 8)
-			fmt.Fprintf(os.Stderr, "[rtc-bridge] ICE-TCP listening on :%d\n", *tcpPort)
+			fmt.Fprintf(os.Stderr, "[rtc-bridge] ICE-TCP listening on :%d\n", boundPort)
 		}
 	}
 

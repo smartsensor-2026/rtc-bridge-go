@@ -18,6 +18,7 @@ class WebRTCBridge:
         mdns_mode: Optional[str] = None,
         port_min: Optional[int] = None,
         port_max: Optional[int] = None,
+        tcp_port: Optional[int] = None,
         host_ip: Optional[str] = None,
     ):
         # UI(app.yaml)에서 주입된 환경변수를 기본값으로 사용
@@ -33,6 +34,8 @@ class WebRTCBridge:
         self.mdns_mode = (mdns_mode or os.getenv("MDNS_MODE", "query")).strip() or "query"
         self.port_min = port_min if port_min is not None else int(os.getenv("PORT_MIN", "50000"))
         self.port_max = port_max if port_max is not None else int(os.getenv("PORT_MAX", "50009"))
+        env_tcp_port = os.getenv("TCP_PORT", "").strip()
+        self.tcp_port = tcp_port if tcp_port is not None else (int(env_tcp_port) if env_tcp_port else None)
         self.host_ip = (host_ip or os.getenv("HOST_IP", "")).strip() or None
 
         here = os.path.dirname(os.path.abspath(__file__))
@@ -96,6 +99,8 @@ class WebRTCBridge:
             args.extend(["--mdns", self.mdns_mode])
         if self.port_min > 0 and self.port_max >= self.port_min:
             args.extend(["--port-min", str(self.port_min), "--port-max", str(self.port_max)])
+        if self.tcp_port is not None:
+            args.extend(["--tcp-port", str(self.tcp_port)])
         if self.host_ip:
             args.extend(["--host-ip", self.host_ip])
 
