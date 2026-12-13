@@ -175,7 +175,13 @@ func parseMDNSMode(mode string) ice.MulticastDNSMode {
 	}
 }
 
-func newPeerConnection(mdnsMode string, portMin, portMax int, hostIP string) (*webrtc.PeerConnection, error) {
+func newPeerConnection(
+	mdnsMode string,
+	portMin int,
+	portMax int,
+	hostIP string,
+	tcpMux ice.TCPMux,
+) (*webrtc.PeerConnection, error) {
 	se := webrtc.SettingEngine{}
 	se.SetICEMulticastDNSMode(parseMDNSMode(mdnsMode))
 
@@ -183,6 +189,14 @@ func newPeerConnection(mdnsMode string, portMin, portMax int, hostIP string) (*w
 		if err := se.SetEphemeralUDPPortRange(uint16(portMin), uint16(portMax)); err != nil {
 			return nil, fmt.Errorf("invalid UDP port range %d-%d: %w", portMin, portMax, err)
 		}
+	}
+
+	if tcpMux != nil {
+		se.SetICETCPMux(tcpMux)
+		se.SetNetworkTypes([]webrtc.NetworkType{
+			webrtc.NetworkTypeUDP4,
+			webrtc.NetworkTypeTCP4,
+		})
 	}
 
 	if hostIP = strings.TrimSpace(hostIP); hostIP != "" {
@@ -281,8 +295,16 @@ func runSendLoop(
 }
 
 // 방 생성자
-func runCreateSession(signalingURL, mdnsMode string, portMin, portMax int, hostIP string, stdinCh <-chan InCmd) {
-	pc, err := newPeerConnection(mdnsMode, portMin, portMax, hostIP)
+func runCreateSession(
+	signalingURL string,
+	mdnsMode string,
+	portMin int,
+	portMax int,
+	hostIP string,
+	tcpMux ice.TCPMux,
+	stdinCh <-chan InCmd,
+) {
+	pc, err := newPeerConnection(mdnsMode, portMin, portMax, hostIP, tcpMux)
 	if err != nil {
 		emit(OutEvent{Event: "error", Error: err.Error()})
 		return
@@ -423,9 +445,10 @@ func runJoinSession(
 	portMin int,
 	portMax int,
 	hostIP string,
+	tcpMux ice.TCPMux,
 	stdinCh <-chan InCmd,
 ) {
-	pc, err := newPeerConnection(mdnsMode, portMin, portMax, hostIP)
+	pc, err := newPeerConnection(mdnsMode, portMin, portMax, hostIP, tcpMux)
 	if err != nil {
 		emit(OutEvent{Event: "error", Error: err.Error()})
 		return
@@ -549,12 +572,25 @@ func main() {
 	mdnsMode := flag.String("mdns", "query", "mDNS mode: query, gather, or disabled")
 	portMin := flag.Int("port-min", 50000, "Minimum UDP port for ICE")
 	portMax := flag.Int("port-max", 50009, "Maximum UDP port for ICE")
+	tcpPort := flag.Int("tcp-port", 50000, "TCP port for passive ICE-TCP (0 to disable)")
 	hostIP := flag.String("host-ip", os.Getenv("HOST_IP"), "External/LAN IP to advertise instead of container IP")
 	flag.Parse()
 
 	if *signalingURL == "" {
 		fmt.Fprintln(os.Stderr, "--url is required")
 		os.Exit(1)
+	}
+
+	var tcpMux ice.TCPMux
+	if *tcpPort > 0 {
+		tcpListener, err := net.ListenTCP("tcp4", &net.TCPAddr{Port: *tcpPort})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[rtc-bridge] ICE-TCP listen failed on :%d: %v\n", *tcpPort, err)
+		} else {
+			defer tcpListener.Close()
+			tcpMux = webrtc.NewICETCPMux(nil, tcpListener, 8)
+			fmt.Fprintf(os.Stderr, "[rtc-bridge] ICE-TCP listening on :%d\n", *tcpPort)
+		}
 	}
 
 	stdinCh := make(chan InCmd, 64)
@@ -577,9 +613,9 @@ func main() {
 
 	for {
 		if *roomCode == "" {
-			runCreateSession(*signalingURL, *mdnsMode, *portMin, *portMax, *hostIP, stdinCh)
+			runCreateSession(*signalingURL, *mdnsMode, *portMin, *portMax, *hostIP, tcpMux, stdinCh)
 		} else {
-			runJoinSession(*signalingURL, *roomCode, *mdnsMode, *portMin, *portMax, *hostIP, stdinCh)
+			runJoinSession(*signalingURL, *roomCode, *mdnsMode, *portMin, *portMax, *hostIP, tcpMux, stdinCh)
 		}
 
 		if !*autoReconnect {
