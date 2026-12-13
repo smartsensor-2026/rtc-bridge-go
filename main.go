@@ -1,19 +1,27 @@
+
 package main
 
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/pion/ice/v4"
+	"github.com/pion/mdns/v2"
 	"github.com/pion/webrtc/v4"
+	"golang.org/x/net/ipv4"
 )
 
 const safeChars = "ACDEFGHJKLMNPQRTUVWXYZ234679"
@@ -37,138 +45,320 @@ var outMu sync.Mutex
 func emit(ev OutEvent) {
 	outMu.Lock()
 	defer outMu.Unlock()
+
 	b, _ := json.Marshal(ev)
 	fmt.Println(string(b))
 }
 
 func generateRoomCode() string {
 	b := make([]byte, 2)
+
 	for i := range b {
 		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(safeChars))))
 		b[i] = safeChars[n.Int64()]
 	}
+
 	return string(b)
 }
 
-func runSession(signalingURL string, stdinCh <-chan InCmd) {
-	config := webrtc.Configuration{
-		ICEServers: []webrtc.ICEServer{
-			{URLs: []string{"stun:stun.l.google.com:19302"}},
+type Channels struct {
+	mu       sync.RWMutex
+	fast     *webrtc.DataChannel
+	reliable *webrtc.DataChannel
+}
+
+func (c *Channels) bind(name string, dc *webrtc.DataChannel) {
+	c.mu.Lock()
+
+	if name == "fast" {
+		c.fast = dc
+	} else if name == "reliable" {
+		c.reliable = dc
+	}
+
+	c.mu.Unlock()
+
+	dc.OnOpen(func() {
+		if name == "fast" {
+			emit(OutEvent{Event: "connected"})
+		}
+	})
+
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		emit(OutEvent{
+			Event:   "message",
+			Channel: name,
+			Data:    string(msg.Data),
+		})
+	})
+}
+
+func (c *Channels) send(cmd InCmd) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if cmd.Channel == "reliable" {
+		if c.reliable != nil &&
+			c.reliable.ReadyState() == webrtc.DataChannelStateOpen {
+			_ = c.reliable.SendText(cmd.Data)
+		}
+		return
+	}
+
+	if c.fast != nil &&
+		c.fast.ReadyState() == webrtc.DataChannelStateOpen {
+		_ = c.fast.SendText(cmd.Data)
+	}
+}
+
+func resolveMDNS(ctx context.Context, host string) (string, error) {
+	addr4, err := net.ResolveUDPAddr("udp4", mdns.DefaultAddressIPv4)
+	if err != nil {
+		return "", err
+	}
+
+	l, err := net.ListenUDP("udp4", addr4)
+	if err != nil {
+		return "", err
+	}
+
+	server, err := mdns.Server(ipv4.NewPacketConn(l), nil, &mdns.Config{})
+	if err != nil {
+		l.Close()
+		return "", err
+	}
+	defer server.Close()
+
+	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	_, ip, err := server.QueryAddr(qCtx, strings.TrimSuffix(host, "."))
+	if err != nil {
+		return "", err
+	}
+
+	return ip.String(), nil
+}
+
+func newHTTPClient() *http.Client {
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err == nil {
+				trimmed := strings.ToLower(strings.TrimSuffix(host, "."))
+				if strings.HasSuffix(trimmed, ".local") {
+					if ip, mdnsErr := resolveMDNS(ctx, host); mdnsErr == nil {
+						return baseDialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+					}
+				}
+			}
+			return baseDialer.DialContext(ctx, network, addr)
 		},
 	}
 
-	pc, err := webrtc.NewPeerConnection(config)
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+	}
+}
+
+func parseMDNSMode(mode string) ice.MulticastDNSMode {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "gather":
+		return ice.MulticastDNSModeQueryAndGather
+	case "disabled":
+		return ice.MulticastDNSModeDisabled
+	default:
+		return ice.MulticastDNSModeQueryOnly
+	}
+}
+
+func newPeerConnection(mdnsMode string) (*webrtc.PeerConnection, error) {
+	se := webrtc.SettingEngine{}
+	se.SetICEMulticastDNSMode(parseMDNSMode(mdnsMode))
+
+	api := webrtc.NewAPI(webrtc.WithSettingEngine(se))
+	return api.NewPeerConnection(webrtc.Configuration{
+		ICEServers: []webrtc.ICEServer{
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
+		},
+	})
+}
+
+func setupConnectionEvents(pc *webrtc.PeerConnection) chan struct{} {
+	disconnected := make(chan struct{})
+	var once sync.Once
+
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateDisconnected ||
+			state == webrtc.PeerConnectionStateFailed ||
+			state == webrtc.PeerConnectionStateClosed {
+			once.Do(func() {
+				close(disconnected)
+			})
+		}
+	})
+
+	return disconnected
+}
+
+func createChannels(pc *webrtc.PeerConnection, channels *Channels) error {
+	orderedFalse := false
+	maxRetransmits := uint16(0)
+
+	fastDC, err := pc.CreateDataChannel("fast", &webrtc.DataChannelInit{
+		Ordered:        &orderedFalse,
+		MaxRetransmits: &maxRetransmits,
+	})
+	if err != nil {
+		return err
+	}
+
+	reliableDC, err := pc.CreateDataChannel("reliable", nil)
+	if err != nil {
+		return err
+	}
+
+	channels.bind("fast", fastDC)
+	channels.bind("reliable", reliableDC)
+
+	return nil
+}
+
+func runSendLoop(
+	disconnected <-chan struct{},
+	stdinCh <-chan InCmd,
+	channels *Channels,
+) {
+	for {
+		select {
+		case <-disconnected:
+			emit(OutEvent{Event: "disconnected"})
+			return
+
+		case cmd, ok := <-stdinCh:
+			if !ok {
+				return
+			}
+
+			if cmd.Cmd == "send" {
+				channels.send(cmd)
+			}
+		}
+	}
+}
+
+// 방 생성자
+func runCreateSession(signalingURL, mdnsMode string, stdinCh <-chan InCmd) {
+	pc, err := newPeerConnection(mdnsMode)
 	if err != nil {
 		emit(OutEvent{Event: "error", Error: err.Error()})
 		return
 	}
 	defer pc.Close()
 
-	// 1. 초저지연 채널 (UDP 모드: 순서 보장 X, 재전송 0)
-	orderedFalse := false
-	maxRetransmits := uint16(0)
-	fastDC, err := pc.CreateDataChannel("fast", &webrtc.DataChannelInit{
-		Ordered:        &orderedFalse,
-		MaxRetransmits: &maxRetransmits,
-	})
-	if err != nil {
+	channels := &Channels{}
+
+	if err := createChannels(pc, channels); err != nil {
 		emit(OutEvent{Event: "error", Error: err.Error()})
 		return
 	}
 
-	// 2. 신뢰성 채널 (TCP 모드: 상태 동기화용)
-	reliableDC, err := pc.CreateDataChannel("reliable", nil)
-	if err != nil {
-		emit(OutEvent{Event: "error", Error: err.Error()})
-		return
-	}
+	disconnected := setupConnectionEvents(pc)
 
-	bindChannel := func(name string, dc *webrtc.DataChannel) {
-		dc.OnOpen(func() {
-			if name == "fast" {
-				emit(OutEvent{Event: "connected"})
-			}
-		})
-		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			emit(OutEvent{Event: "message", Channel: name, Data: string(msg.Data)})
-		})
-	}
-	bindChannel("fast", fastDC)
-	bindChannel("reliable", reliableDC)
-
-	disconnected := make(chan struct{})
-	var once sync.Once
-	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateDisconnected ||
-			state == webrtc.PeerConnectionStateFailed ||
-			state == webrtc.PeerConnectionStateClosed {
-			once.Do(func() { close(disconnected) })
-		}
-	})
-
-	// Vanilla ICE 수집 완료 대기
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		emit(OutEvent{Event: "error", Error: err.Error()})
 		return
 	}
+
 	gatherComplete := webrtc.GatheringCompletePromise(pc)
+
 	if err := pc.SetLocalDescription(offer); err != nil {
 		emit(OutEvent{Event: "error", Error: err.Error()})
 		return
 	}
+
 	<-gatherComplete
 
-	// 시그널링 서버에 2글자 방 코드 등록
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := newHTTPClient()
+
 	var roomCode string
+
 	for {
 		candidate := generateRoomCode()
+
 		body, _ := json.Marshal(map[string]any{
 			"roomId": candidate,
 			"sdp":    pc.LocalDescription(),
 		})
-		resp, err := client.Post(signalingURL+"/offer", "application/json", bytes.NewReader(body))
+
+		resp, err := client.Post(
+			signalingURL+"/offer",
+			"application/json",
+			bytes.NewReader(body),
+		)
+
 		if err != nil {
 			emit(OutEvent{Event: "error", Error: err.Error()})
 			time.Sleep(2 * time.Second)
 			continue
 		}
+
 		resp.Body.Close()
+
 		if resp.StatusCode == http.StatusOK {
 			roomCode = candidate
 			break
 		}
-		if resp.StatusCode == http.StatusConflict {
-			continue
+
+		if resp.StatusCode != http.StatusConflict {
+			emit(OutEvent{
+				Event: "error",
+				Error: fmt.Sprintf("offer registration failed: %s", resp.Status),
+			})
+			time.Sleep(time.Second)
 		}
-		time.Sleep(1 * time.Second)
 	}
 
 	emit(OutEvent{Event: "ready", Room: roomCode})
 
-	// Answer 폴링 (최대 60초)
+	// Answer 대기
 	answered := false
+
 	for i := 0; i < 60; i++ {
 		select {
 		case <-disconnected:
 			return
-		case <-time.After(1 * time.Second):
+		case <-time.After(time.Second):
 		}
 
-		resp, err := client.Get(fmt.Sprintf("%s/answer?room=%s", signalingURL, roomCode))
+		resp, err := client.Get(
+			fmt.Sprintf("%s/answer?room=%s",
+				signalingURL,
+				url.QueryEscape(roomCode),
+			),
+		)
+
 		if err != nil {
 			continue
 		}
+
 		if resp.StatusCode == http.StatusOK {
 			var res struct {
 				SDP webrtc.SessionDescription `json:"sdp"`
 			}
-			json.NewDecoder(resp.Body).Decode(&res)
+
+			err := json.NewDecoder(resp.Body).Decode(&res)
 			resp.Body.Close()
-			if err := pc.SetRemoteDescription(res.SDP); err == nil {
-				answered = true
-				break
+
+			if err == nil && res.SDP.SDP != "" {
+				if err := pc.SetRemoteDescription(res.SDP); err == nil {
+					answered = true
+					break
+				}
 			}
 		} else {
 			resp.Body.Close()
@@ -176,33 +366,145 @@ func runSession(signalingURL string, stdinCh <-chan InCmd) {
 	}
 
 	if !answered {
-		return // 타임아웃 시 세션 종료 후 새 방 코드로 재시작
+		emit(OutEvent{
+			Event: "error",
+			Error: "timed out waiting for answer",
+		})
+		return
 	}
 
-	// 연결 유지 및 stdin 송신 루프
-	for {
+	runSendLoop(disconnected, stdinCh, channels)
+}
+
+// 방 참여자
+func runJoinSession(
+	signalingURL string,
+	roomCode string,
+	mdnsMode string,
+	stdinCh <-chan InCmd,
+) {
+	pc, err := newPeerConnection(mdnsMode)
+	if err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+	defer pc.Close()
+
+	channels := &Channels{}
+
+	// 방 생성자가 만든 DataChannel을 수신한다.
+	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		channels.bind(dc.Label(), dc)
+	})
+
+	disconnected := setupConnectionEvents(pc)
+
+	client := newHTTPClient()
+
+	// Offer 가져오기
+	var offer webrtc.SessionDescription
+	gotOffer := false
+
+	for i := 0; i < 60; i++ {
 		select {
 		case <-disconnected:
-			emit(OutEvent{Event: "disconnected"})
 			return
-		case cmd, ok := <-stdinCh:
-			if !ok {
-				return
+		case <-time.After(time.Second):
+		}
+
+		resp, err := client.Get(
+			fmt.Sprintf("%s/offer?room=%s",
+				signalingURL,
+				url.QueryEscape(roomCode),
+			),
+		)
+
+		if err != nil {
+			continue
+		}
+
+		if resp.StatusCode == http.StatusOK {
+			var res struct {
+				SDP webrtc.SessionDescription `json:"sdp"`
 			}
-			if cmd.Cmd == "send" {
-				if cmd.Channel == "reliable" && reliableDC.ReadyState() == webrtc.DataChannelStateOpen {
-					_ = reliableDC.SendText(cmd.Data)
-				} else if fastDC.ReadyState() == webrtc.DataChannelStateOpen {
-					_ = fastDC.SendText(cmd.Data)
-				}
+
+			err := json.NewDecoder(resp.Body).Decode(&res)
+			resp.Body.Close()
+
+			if err == nil && res.SDP.SDP != "" {
+				offer = res.SDP
+				gotOffer = true
+				break
 			}
+		} else {
+			resp.Body.Close()
 		}
 	}
+
+	if !gotOffer {
+		emit(OutEvent{
+			Event: "error",
+			Error: "timed out waiting for offer",
+		})
+		return
+	}
+
+	if err := pc.SetRemoteDescription(offer); err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+
+	// Answer 생성
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+
+	gatherComplete := webrtc.GatheringCompletePromise(pc)
+
+	if err := pc.SetLocalDescription(answer); err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+
+	<-gatherComplete
+
+	// Answer 등록
+	body, _ := json.Marshal(map[string]any{
+		"roomId": roomCode,
+		"sdp":    pc.LocalDescription(),
+	})
+
+	resp, err := client.Post(
+		signalingURL+"/answer",
+		"application/json",
+		bytes.NewReader(body),
+	)
+
+	if err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		emit(OutEvent{
+			Event: "error",
+			Error: fmt.Sprintf("answer registration failed: %s", resp.Status),
+		})
+		return
+	}
+
+	runSendLoop(disconnected, stdinCh, channels)
 }
 
 func main() {
 	signalingURL := flag.String("url", "", "Signaling server base URL")
-	autoReconnect := flag.Bool("reconnect", true, "Auto recreate room on disconnect")
+	roomCode := flag.String("room", "", "Join an existing room")
+	autoReconnect := flag.Bool("reconnect", true, "Auto reconnect")
+	mdnsMode := flag.String("mdns", "query", "mDNS mode: query, gather, or disabled")
 	flag.Parse()
 
 	if *signalingURL == "" {
@@ -211,22 +513,38 @@ func main() {
 	}
 
 	stdinCh := make(chan InCmd, 64)
+	stdinClosed := make(chan struct{})
+
 	go func() {
 		scanner := bufio.NewScanner(os.Stdin)
+
 		for scanner.Scan() {
 			var cmd InCmd
+
 			if err := json.Unmarshal(scanner.Bytes(), &cmd); err == nil {
 				stdinCh <- cmd
 			}
 		}
+
 		close(stdinCh)
+		close(stdinClosed)
 	}()
 
 	for {
-		runSession(*signalingURL, stdinCh)
+		if *roomCode == "" {
+			runCreateSession(*signalingURL, *mdnsMode, stdinCh)
+		} else {
+			runJoinSession(*signalingURL, *roomCode, *mdnsMode, stdinCh)
+		}
+
 		if !*autoReconnect {
 			break
 		}
-		time.Sleep(500 * time.Millisecond)
+
+		select {
+		case <-stdinClosed:
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 }
