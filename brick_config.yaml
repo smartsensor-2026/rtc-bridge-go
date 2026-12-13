@@ -1,0 +1,7 @@
+id: webrtc_bridge
+name: webrtc_bridge
+variables:
+  - name: SIGNALING_URL
+    description: signaling endpoint
+  - name: AUTO_RECONNECT
+    description: Auto recreate room on disconnect (true/false)
