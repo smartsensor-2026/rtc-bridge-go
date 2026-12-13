@@ -149,7 +149,8 @@ class WebRTCBridge:
         for line in proc.stderr:
             line = line.strip()
             if line:
-                self._emit_error(line)
+                sys.stderr.write(f"[WebRTCBridge] {line}\n")
+                sys.stderr.flush()
 
     def _read_loop(self):
         proc = self._proc

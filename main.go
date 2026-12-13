@@ -187,11 +187,25 @@ func newPeerConnection(mdnsMode string) (*webrtc.PeerConnection, error) {
 	})
 }
 
+func logCandidates(prefix, sdp string) {
+	for _, line := range strings.Split(sdp, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "a=candidate:") {
+			fmt.Fprintf(os.Stderr, "[rtc-bridge] %s %s\n", prefix, line)
+		}
+	}
+}
+
 func setupConnectionEvents(pc *webrtc.PeerConnection) chan struct{} {
 	disconnected := make(chan struct{})
 	var once sync.Once
 
+	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+		fmt.Fprintf(os.Stderr, "[rtc-bridge] ice state: %s\n", state.String())
+	})
+
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		fmt.Fprintf(os.Stderr, "[rtc-bridge] connection state: %s\n", state.String())
 		if state == webrtc.PeerConnectionStateDisconnected ||
 			state == webrtc.PeerConnectionStateFailed ||
 			state == webrtc.PeerConnectionStateClosed {
@@ -283,6 +297,10 @@ func runCreateSession(signalingURL, mdnsMode string, stdinCh <-chan InCmd) {
 
 	<-gatherComplete
 
+	if local := pc.LocalDescription(); local != nil {
+		logCandidates("local-offer", local.SDP)
+	}
+
 	client := newHTTPClient()
 
 	var roomCode string
@@ -324,6 +342,7 @@ func runCreateSession(signalingURL, mdnsMode string, stdinCh <-chan InCmd) {
 	}
 
 	emit(OutEvent{Event: "ready", Room: roomCode})
+	fmt.Fprintf(os.Stderr, "[rtc-bridge] ready room=%s\n", roomCode)
 
 	// Answer 대기
 	answered := false
@@ -355,9 +374,13 @@ func runCreateSession(signalingURL, mdnsMode string, stdinCh <-chan InCmd) {
 			resp.Body.Close()
 
 			if err == nil && res.SDP.SDP != "" {
+				logCandidates("remote-answer", res.SDP.SDP)
 				if err := pc.SetRemoteDescription(res.SDP); err == nil {
+					fmt.Fprintf(os.Stderr, "[rtc-bridge] remote answer applied room=%s\n", roomCode)
 					answered = true
 					break
+				} else {
+					fmt.Fprintf(os.Stderr, "[rtc-bridge] SetRemoteDescription error: %v\n", err)
 				}
 			}
 		} else {
