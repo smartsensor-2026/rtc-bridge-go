@@ -6,9 +6,11 @@ It exposes a Go binary (`rtc-bridge-arm64`) communicating over `stdin`/`stdout` 
 ## Features
 
 - **Dual DataChannels**:
-  - `fast`: unordered, `MaxRetransmits: 0` (low-latency real-time packets)
+  - `fast`: unordered, `MaxRetransmits: 0`; sends are dropped when the local
+    buffer reaches 16 KiB, so use it for replaceable real-time updates
   - `reliable`: ordered, reliable delivery
 - **Create & Join modes**: Create a 2-character room (`--room` omitted) or join an existing room (`--room <code>`).
+- **Multi-peer host rooms**: Each browser or Arduino joining the same code gets an independent WebRTC peer connection; host events include `peer_id` and host sends can target one peer or broadcast.
 - **Docker / Arduino App Lab Friendly**:
   - Supports `HOST_IP` (`--host-ip`) address rewrite so containers behind Docker bridge advertise the board's LAN IP instead of the container IP.
   - Supports **ICE-TCP (`passive`)** (`--tcp-port`, default `50000`) with automatic port fallback across `--port-min`..`--port-max` (`50000`–`50009`) when running multiple `WebRTCBridge` instances on the same device.
@@ -51,12 +53,12 @@ def on_ready(room_code: str):
     print("Room:", room_code)
 
 @rtc.on_connect
-def on_connect():
-    rtc.send("hello", channel="reliable")
+def on_connect(peer_id: str):
+    rtc.send("hello", channel="reliable", peer_id=peer_id)
 
 @rtc.on_message
-def on_message(data: str, channel: str):
-    print(channel, data)
+def on_message(data: str, channel: str, peer_id: str):
+    print(peer_id, channel, data)
 
 @rtc.on_error
 def on_error(err: str):
@@ -77,6 +79,10 @@ rtc_peer = WebRTCBridge(
 )
 ```
 
+Every guest joins the same host room code. The host can serve multiple guests
+at once; `send(..., peer_id=...)` targets one connection and omitting
+`peer_id` broadcasts to all connected peers.
+
 ## CLI Flags & Environment Variables
 
 | Flag | Env Var (`__init__.py`) | Default | Description |
@@ -94,9 +100,9 @@ rtc_peer = WebRTCBridge(
 
 - **Events (`stdout`)**:
   - `{"event":"ready","room":"QP"}`
-  - `{"event":"connected"}`
-  - `{"event":"disconnected"}`
-  - `{"event":"message","channel":"fast","data":"..."}`
+  - `{"event":"connected","peer_id":"..."}`
+  - `{"event":"disconnected","peer_id":"..."}`
+  - `{"event":"message","peer_id":"...","channel":"fast","data":"..."}`
   - `{"event":"error","error":"..."}`
 - **Commands (`stdin`)**:
-  - `{"cmd":"send","channel":"fast","data":"..."}`
+  - `{"cmd":"send","peer_id":"...","channel":"fast","data":"..."}`

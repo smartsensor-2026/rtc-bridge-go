@@ -1,4 +1,3 @@
-
 package main
 
 import (
@@ -6,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -29,6 +29,7 @@ const safeChars = "ACDEFGHJKLMNPQRTUVWXYZ234679"
 type OutEvent struct {
 	Event   string `json:"event"`
 	Room    string `json:"room,omitempty"`
+	PeerID  string `json:"peer_id,omitempty"`
 	Channel string `json:"channel,omitempty"`
 	Data    string `json:"data,omitempty"`
 	Error   string `json:"error,omitempty"`
@@ -36,6 +37,7 @@ type OutEvent struct {
 
 type InCmd struct {
 	Cmd     string `json:"cmd"`
+	PeerID  string `json:"peer_id,omitempty"`
 	Channel string `json:"channel,omitempty"`
 	Data    string `json:"data,omitempty"`
 }
@@ -62,13 +64,24 @@ func generateRoomCode() string {
 }
 
 type Channels struct {
-	mu       sync.RWMutex
-	fast     *webrtc.DataChannel
-	reliable *webrtc.DataChannel
+	mu                 sync.RWMutex
+	fast               *webrtc.DataChannel
+	reliable           *webrtc.DataChannel
+	peerID             string
+	opened             map[string]bool
+	connected          bool
+	fastDropped        uint64
+	lastFastDropReport time.Time
 }
 
-func (c *Channels) bind(name string, dc *webrtc.DataChannel) {
+const maxFastBufferedAmount = 16 * 1024
+
+func (c *Channels) bind(name, peerID string, dc *webrtc.DataChannel) {
 	c.mu.Lock()
+	if c.opened == nil {
+		c.opened = make(map[string]bool)
+	}
+	c.peerID = peerID
 
 	if name == "fast" {
 		c.fast = dc
@@ -79,14 +92,23 @@ func (c *Channels) bind(name string, dc *webrtc.DataChannel) {
 	c.mu.Unlock()
 
 	dc.OnOpen(func() {
-		if name == "fast" {
-			emit(OutEvent{Event: "connected"})
+		c.mu.Lock()
+		c.opened[name] = true
+		ready := c.opened["fast"] && c.opened["reliable"] && !c.connected
+		if ready {
+			c.connected = true
+		}
+		eventPeerID := c.peerID
+		c.mu.Unlock()
+		if ready {
+			emit(OutEvent{Event: "connected", PeerID: eventPeerID})
 		}
 	})
 
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 		emit(OutEvent{
 			Event:   "message",
+			PeerID:  peerID,
 			Channel: name,
 			Data:    string(msg.Data),
 		})
@@ -94,20 +116,42 @@ func (c *Channels) bind(name string, dc *webrtc.DataChannel) {
 }
 
 func (c *Channels) send(cmd InCmd) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	if cmd.Channel == "reliable" {
-		if c.reliable != nil &&
-			c.reliable.ReadyState() == webrtc.DataChannelStateOpen {
-			_ = c.reliable.SendText(cmd.Data)
+		if c.reliable == nil ||
+			c.reliable.ReadyState() != webrtc.DataChannelStateOpen {
+			fmt.Fprintf(os.Stderr, "[WebRTC:%s] reliable send skipped: channel not open\n", c.peerID)
+			return
+		}
+		if err := c.reliable.SendText(cmd.Data); err != nil {
+			fmt.Fprintf(os.Stderr, "[WebRTC:%s] reliable send failed: %v\n", c.peerID, err)
 		}
 		return
 	}
 
 	if c.fast != nil &&
 		c.fast.ReadyState() == webrtc.DataChannelStateOpen {
-		_ = c.fast.SendText(cmd.Data)
+		buffered := c.fast.BufferedAmount()
+		if buffered >= maxFastBufferedAmount {
+			c.fastDropped++
+			if time.Since(c.lastFastDropReport) >= time.Second {
+				fmt.Fprintf(
+					os.Stderr,
+					"[WebRTC:%s] dropped %d fast messages (buffered=%d bytes)\n",
+					c.peerID,
+					c.fastDropped,
+					buffered,
+				)
+				c.fastDropped = 0
+				c.lastFastDropReport = time.Now()
+			}
+			return
+		}
+		if err := c.fast.SendText(cmd.Data); err != nil {
+			fmt.Fprintf(os.Stderr, "[WebRTC:%s] fast send failed: %v\n", c.peerID, err)
+		}
 	}
 }
 
@@ -218,15 +262,6 @@ func newPeerConnection(
 	})
 }
 
-func logCandidates(prefix, sdp string) {
-	for _, line := range strings.Split(sdp, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "a=candidate:") {
-			fmt.Fprintf(os.Stderr, "[rtc-bridge] %s %s\n", prefix, line)
-		}
-	}
-}
-
 func setupConnectionEvents(pc *webrtc.PeerConnection) chan struct{} {
 	disconnected := make(chan struct{})
 	var once sync.Once
@@ -248,38 +283,16 @@ func setupConnectionEvents(pc *webrtc.PeerConnection) chan struct{} {
 	return disconnected
 }
 
-func createChannels(pc *webrtc.PeerConnection, channels *Channels) error {
-	orderedFalse := false
-	maxRetransmits := uint16(0)
-
-	fastDC, err := pc.CreateDataChannel("fast", &webrtc.DataChannelInit{
-		Ordered:        &orderedFalse,
-		MaxRetransmits: &maxRetransmits,
-	})
-	if err != nil {
-		return err
-	}
-
-	reliableDC, err := pc.CreateDataChannel("reliable", nil)
-	if err != nil {
-		return err
-	}
-
-	channels.bind("fast", fastDC)
-	channels.bind("reliable", reliableDC)
-
-	return nil
-}
-
 func runSendLoop(
 	disconnected <-chan struct{},
 	stdinCh <-chan InCmd,
 	channels *Channels,
+	peerID string,
 ) {
 	for {
 		select {
 		case <-disconnected:
-			emit(OutEvent{Event: "disconnected"})
+			emit(OutEvent{Event: "disconnected", PeerID: peerID})
 			return
 
 		case cmd, ok := <-stdinCh:
@@ -303,56 +316,19 @@ func runCreateSession(
 	hostIP string,
 	tcpMux ice.TCPMux,
 	stdinCh <-chan InCmd,
+	stdinClosed <-chan struct{},
 ) {
-	pc, err := newPeerConnection(mdnsMode, portMin, portMax, hostIP, tcpMux)
-	if err != nil {
-		emit(OutEvent{Event: "error", Error: err.Error()})
-		return
-	}
-	defer pc.Close()
-
-	channels := &Channels{}
-
-	if err := createChannels(pc, channels); err != nil {
-		emit(OutEvent{Event: "error", Error: err.Error()})
-		return
-	}
-
-	disconnected := setupConnectionEvents(pc)
-
-	offer, err := pc.CreateOffer(nil)
-	if err != nil {
-		emit(OutEvent{Event: "error", Error: err.Error()})
-		return
-	}
-
-	gatherComplete := webrtc.GatheringCompletePromise(pc)
-
-	if err := pc.SetLocalDescription(offer); err != nil {
-		emit(OutEvent{Event: "error", Error: err.Error()})
-		return
-	}
-
-	<-gatherComplete
-
-	if local := pc.LocalDescription(); local != nil {
-		logCandidates("local-offer", local.SDP)
-	}
-
 	client := newHTTPClient()
-
 	var roomCode string
 
 	for {
 		candidate := generateRoomCode()
-
 		body, _ := json.Marshal(map[string]any{
 			"roomId": candidate,
-			"sdp":    pc.LocalDescription(),
 		})
 
 		resp, err := client.Post(
-			signalingURL+"/offer",
+			signalingURL+"/session",
 			"application/json",
 			bytes.NewReader(body),
 		)
@@ -382,8 +358,167 @@ func runCreateSession(
 	emit(OutEvent{Event: "ready", Room: roomCode})
 	fmt.Fprintf(os.Stderr, "[rtc-bridge] ready room=%s\n", roomCode)
 
-	// Answer 대기
-	answered := false
+	peerMu := sync.RWMutex{}
+	peerChannels := make(map[string]*Channels)
+	startPeer := func(peerID string) {
+		peerMu.Lock()
+		if _, exists := peerChannels[peerID]; exists {
+			peerMu.Unlock()
+			return
+		}
+		channels := &Channels{}
+		peerChannels[peerID] = channels
+		peerMu.Unlock()
+
+		go func() {
+			defer func() {
+				peerMu.Lock()
+				delete(peerChannels, peerID)
+				peerMu.Unlock()
+			}()
+			runHostPeer(
+				client,
+				signalingURL,
+				roomCode,
+				peerID,
+				mdnsMode,
+				portMin,
+				portMax,
+				hostIP,
+				tcpMux,
+				channels,
+			)
+		}()
+	}
+
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stdinClosed:
+				return
+			case <-ticker.C:
+			}
+
+			resp, err := client.Get(
+				fmt.Sprintf("%s/joins?room=%s",
+					signalingURL,
+					url.QueryEscape(roomCode),
+				),
+			)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[rtc-bridge] join poll failed: %v\n", err)
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				if resp.StatusCode != http.StatusNotFound {
+					fmt.Fprintf(os.Stderr, "[rtc-bridge] join poll returned %s\n", resp.Status)
+				}
+				resp.Body.Close()
+				continue
+			}
+			var pending struct {
+				Peers []string `json:"peers"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&pending)
+			resp.Body.Close()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[rtc-bridge] invalid join response: %v\n", err)
+				continue
+			}
+			for _, peerID := range pending.Peers {
+				if peerID != "" {
+					startPeer(peerID)
+				}
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-stdinClosed:
+			return
+		case cmd, ok := <-stdinCh:
+			if !ok {
+				return
+			}
+			if cmd.Cmd != "send" {
+				continue
+			}
+			peerMu.RLock()
+			if cmd.PeerID != "" {
+				if channels := peerChannels[cmd.PeerID]; channels != nil {
+					channels.send(cmd)
+				} else {
+					fmt.Fprintf(os.Stderr, "[rtc-bridge] send target peer unavailable: %s\n", cmd.PeerID)
+				}
+			} else {
+				for _, channels := range peerChannels {
+					channels.send(cmd)
+				}
+			}
+			peerMu.RUnlock()
+		}
+	}
+}
+
+func runHostPeer(
+	client *http.Client,
+	signalingURL string,
+	roomCode string,
+	peerID string,
+	mdnsMode string,
+	portMin int,
+	portMax int,
+	hostIP string,
+	tcpMux ice.TCPMux,
+	channels *Channels,
+) {
+	pc, err := newPeerConnection(mdnsMode, portMin, portMax, hostIP, tcpMux)
+	if err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+	defer pc.Close()
+
+	if err := createPeerChannels(pc, channels, peerID); err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+	disconnected := setupConnectionEvents(pc)
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+	gatherComplete := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(offer); err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+	<-gatherComplete
+
+	body, _ := json.Marshal(map[string]any{
+		"roomId": roomCode,
+		"peerId": peerID,
+		"sdp":    pc.LocalDescription(),
+	})
+	resp, err := client.Post(
+		signalingURL+"/peer/offer",
+		"application/json",
+		bytes.NewReader(body),
+	)
+	if err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		emit(OutEvent{Event: "error", Error: fmt.Sprintf("offer registration failed: %s", resp.Status)})
+		return
+	}
 
 	for i := 0; i < 60; i++ {
 		select {
@@ -391,50 +526,57 @@ func runCreateSession(
 			return
 		case <-time.After(time.Second):
 		}
-
-		resp, err := client.Get(
-			fmt.Sprintf("%s/answer?room=%s",
-				signalingURL,
-				url.QueryEscape(roomCode),
-			),
-		)
-
+		resp, err = client.Get(fmt.Sprintf(
+			"%s/peer/answer?room=%s&peerId=%s",
+			signalingURL,
+			url.QueryEscape(roomCode),
+			url.QueryEscape(peerID),
+		))
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "[rtc-bridge] answer poll failed for peer %s: %v\n", peerID, err)
 			continue
 		}
-
 		if resp.StatusCode == http.StatusOK {
-			var res struct {
+			var answer struct {
 				SDP webrtc.SessionDescription `json:"sdp"`
 			}
-
-			err := json.NewDecoder(resp.Body).Decode(&res)
+			err = json.NewDecoder(resp.Body).Decode(&answer)
 			resp.Body.Close()
-
-			if err == nil && res.SDP.SDP != "" {
-				logCandidates("remote-answer", res.SDP.SDP)
-				if err := pc.SetRemoteDescription(res.SDP); err == nil {
-					fmt.Fprintf(os.Stderr, "[rtc-bridge] remote answer applied room=%s\n", roomCode)
-					answered = true
-					break
-				} else {
-					fmt.Fprintf(os.Stderr, "[rtc-bridge] SetRemoteDescription error: %v\n", err)
+			if err == nil && answer.SDP.SDP != "" {
+				if err = pc.SetRemoteDescription(answer.SDP); err == nil {
+					fmt.Fprintf(os.Stderr, "[rtc-bridge] peer %s connected to room=%s\n", peerID, roomCode)
+					<-disconnected
+					emit(OutEvent{Event: "disconnected", PeerID: peerID})
+					return
 				}
 			}
 		} else {
+			if resp.StatusCode != http.StatusNoContent {
+				fmt.Fprintf(os.Stderr, "[rtc-bridge] answer poll for peer %s returned %s\n", peerID, resp.Status)
+			}
 			resp.Body.Close()
 		}
 	}
+	emit(OutEvent{Event: "error", Error: fmt.Sprintf("timed out waiting for peer %s answer", peerID)})
+}
 
-	if !answered {
-		emit(OutEvent{
-			Event: "error",
-			Error: "timed out waiting for answer",
-		})
-		return
+func createPeerChannels(pc *webrtc.PeerConnection, channels *Channels, peerID string) error {
+	orderedFalse := false
+	maxRetransmits := uint16(0)
+	fastDC, err := pc.CreateDataChannel("fast", &webrtc.DataChannelInit{
+		Ordered:        &orderedFalse,
+		MaxRetransmits: &maxRetransmits,
+	})
+	if err != nil {
+		return err
 	}
-
-	runSendLoop(disconnected, stdinCh, channels)
+	reliableDC, err := pc.CreateDataChannel("reliable", nil)
+	if err != nil {
+		return err
+	}
+	channels.bind("fast", peerID, fastDC)
+	channels.bind("reliable", peerID, reliableDC)
+	return nil
 }
 
 // 방 참여자
@@ -448,6 +590,12 @@ func runJoinSession(
 	tcpMux ice.TCPMux,
 	stdinCh <-chan InCmd,
 ) {
+	peerID := generatePeerID()
+	if peerID == "" {
+		emit(OutEvent{Event: "error", Error: "could not generate peer ID"})
+		return
+	}
+
 	pc, err := newPeerConnection(mdnsMode, portMin, portMax, hostIP, tcpMux)
 	if err != nil {
 		emit(OutEvent{Event: "error", Error: err.Error()})
@@ -459,12 +607,30 @@ func runJoinSession(
 
 	// 방 생성자가 만든 DataChannel을 수신한다.
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
-		channels.bind(dc.Label(), dc)
+		channels.bind(dc.Label(), peerID, dc)
 	})
 
 	disconnected := setupConnectionEvents(pc)
 
 	client := newHTTPClient()
+	joinBody, _ := json.Marshal(map[string]string{
+		"roomId": roomCode,
+		"peerId": peerID,
+	})
+	joinResp, err := client.Post(
+		signalingURL+"/join",
+		"application/json",
+		bytes.NewReader(joinBody),
+	)
+	if err != nil {
+		emit(OutEvent{Event: "error", Error: err.Error()})
+		return
+	}
+	joinResp.Body.Close()
+	if joinResp.StatusCode != http.StatusOK {
+		emit(OutEvent{Event: "error", Error: fmt.Sprintf("join request failed: %s", joinResp.Status)})
+		return
+	}
 
 	// Offer 가져오기
 	var offer webrtc.SessionDescription
@@ -478,9 +644,10 @@ func runJoinSession(
 		}
 
 		resp, err := client.Get(
-			fmt.Sprintf("%s/offer?room=%s",
+			fmt.Sprintf("%s/peer/offer?room=%s&peerId=%s",
 				signalingURL,
 				url.QueryEscape(roomCode),
+				url.QueryEscape(peerID),
 			),
 		)
 
@@ -501,6 +668,10 @@ func runJoinSession(
 				gotOffer = true
 				break
 			}
+		} else if resp.StatusCode != http.StatusNoContent {
+			resp.Body.Close()
+			emit(OutEvent{Event: "error", Error: fmt.Sprintf("offer request failed: %s", resp.Status)})
+			return
 		} else {
 			resp.Body.Close()
 		}
@@ -538,11 +709,12 @@ func runJoinSession(
 	// Answer 등록
 	body, _ := json.Marshal(map[string]any{
 		"roomId": roomCode,
+		"peerId": peerID,
 		"sdp":    pc.LocalDescription(),
 	})
 
 	resp, err := client.Post(
-		signalingURL+"/answer",
+		signalingURL+"/peer/answer",
 		"application/json",
 		bytes.NewReader(body),
 	)
@@ -562,7 +734,15 @@ func runJoinSession(
 		return
 	}
 
-	runSendLoop(disconnected, stdinCh, channels)
+	runSendLoop(disconnected, stdinCh, channels, peerID)
+}
+
+func generatePeerID() string {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(random)
 }
 
 func listenTCPInRange(tcpPort, portMin, portMax int) (*net.TCPListener, int, error) {
@@ -637,7 +817,7 @@ func main() {
 
 	for {
 		if *roomCode == "" {
-			runCreateSession(*signalingURL, *mdnsMode, *portMin, *portMax, *hostIP, tcpMux, stdinCh)
+			runCreateSession(*signalingURL, *mdnsMode, *portMin, *portMax, *hostIP, tcpMux, stdinCh, stdinClosed)
 		} else {
 			runJoinSession(*signalingURL, *roomCode, *mdnsMode, *portMin, *portMax, *hostIP, tcpMux, stdinCh)
 		}
